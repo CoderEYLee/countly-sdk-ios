@@ -4,6 +4,7 @@
 //
 // Please visit www.count.ly for more information.
 #import "CountlyCommon.h"
+#import "CountlyEventBatch.h"
 
 @interface CountlyPersistency ()
 @property (nonatomic) NSMutableArray* queuedRequests;
@@ -387,6 +388,7 @@ static dispatch_once_t onceToken;
 
 - (void)recordEvent:(CountlyEvent *)event callback:(CLYRequestCallback)callback
 {
+    event.segmentation = [CountlyEventBatch stampSegmentation:event.segmentation];
     @synchronized (self.recordedEvents)
     {
         if ([CountlyUserDetails.sharedInstance hasUnsyncedChanges])

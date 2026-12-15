@@ -5,6 +5,7 @@
 // Please visit www.count.ly for more information.
 
 #import "CountlyCommon.h"
+#import "CountlyEventBatch.h"
 #import <stdatomic.h>
 
 @interface CountlyConnectionManager ()
@@ -87,6 +88,7 @@ CLYAttributionKey const CLYAttributionKeyADID = kCountlyQSKeyADID;
 NSString* const kCountlyUploadBoundary = @"0cae04a8b698d63ff6ea55d168993f21";
 
 NSString* const kCountlyEndpointI = @"/i"; //NOTE: input endpoint
+static NSString* const kEventBatchEndpoint = @"/v1/events";
 NSString* const kCountlyEndpointO = @"/o"; //NOTE: output endpoint
 NSString* const kCountlyEndpointSDK = @"/sdk";
 NSString* const kCountlyEndpointFeedback = @"/feedback";
@@ -344,14 +346,25 @@ static dispatch_once_t onceToken;
 
     _URLSessionConfiguration.timeoutIntervalForRequest = [CountlyServerConfig.sharedInstance requestTimeoutDuration];
     _URLSessionConfiguration.timeoutIntervalForResource = [CountlyServerConfig.sharedInstance requestTimeoutDuration];
-    NSString* queryString = firstItemInQueue;
-    NSString* endPoint = kCountlyEndpointI;
-    
-    NSString* overrideEndPoint = [self extractAndRemoveParameter:&queryString parameter: kCountlyNewEndPoint];
-    if(overrideEndPoint) {
-        endPoint = overrideEndPoint;
+    if ([CountlyEventBatch isPaused])
+    {
+        atomic_store(&_isProcessingQueue, NO);
+        [CountlyCommon.sharedInstance setSdkLogsTransportWork:callerTransportWork];
+        return;
     }
-    
+
+    NSData* jsonBody = [CountlyEventBatch jsonBodyForQuery:firstItemInQueue];
+    if (!jsonBody)
+    {
+        [CountlyPersistency.sharedInstance removeFromQueue:firstItemInQueue];
+        [CountlyPersistency.sharedInstance saveToFile];
+        atomic_store(&_isProcessingQueue, NO);
+        [CountlyCommon.sharedInstance setSdkLogsTransportWork:callerTransportWork];
+        [self proceedOnQueue];
+        return;
+    }
+
+    NSString* queryString = firstItemInQueue;
     NSString* callbackID = [self extractAndRemoveParameter:&queryString parameter: kCountlyCallbackID];
     __block CLYRequestCallback requestCallback = nil;
     if(callbackID){
@@ -363,57 +376,13 @@ static dispatch_once_t onceToken;
     
     [CountlyCommon.sharedInstance startBackgroundTask];
 
-    queryString = [self appendRemainingRequest:queryString];
-    NSMutableData* pictureUploadData = [self pictureUploadDataForQueryString:queryString];
-
-    if (!pictureUploadData)
-    {
-        queryString = [self appendChecksum:queryString];
-    }
-
-    NSString* serverInputEndpoint = [self.host stringByAppendingString:endPoint];
-    NSMutableURLRequest* request;
-    
-    if (pictureUploadData)
-    {
-        request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:serverInputEndpoint]];
-        NSString *contentType = [@"multipart/form-data; boundary=" stringByAppendingString:kCountlyUploadBoundary];
-        [request addValue:contentType forHTTPHeaderField: @"Content-Type"];
-        
-        NSArray *query = [queryString componentsSeparatedByString:@"&"];
-        NSEnumerator *e = [query objectEnumerator];
-        NSString* kvString;
-        while (kvString = [e nextObject]) {
-            NSArray *kv = [kvString componentsSeparatedByString:@"="];
-            [self addMultipart:pictureUploadData andKey:[kv[0] stringByRemovingPercentEncoding] andValue:[kv[1] stringByRemovingPercentEncoding]];
-        }
-        
-        if (self.secretSalt)
-        {
-            NSString* checksum = [[[queryString stringByRemovingPercentEncoding] stringByAppendingString:self.secretSalt] cly_SHA256];
-            [self addMultipart:pictureUploadData andKey:kCountlyQSKeyChecksum256 andValue:checksum];
-        }
-        
-        NSString* boundaryEnd = [NSString stringWithFormat:@"\r\n--%@--\r\n", kCountlyUploadBoundary];
-        [pictureUploadData appendData:[boundaryEnd cly_dataUTF8]];
-        request.HTTPMethod = @"POST";
-        request.HTTPBody = pictureUploadData;
-        CLY_LOG_D(@"%s request will be sent as a multipart POST with picture data, endpoint: [%@], upload data size: [%lu] bytes", __FUNCTION__, endPoint, (unsigned long)pictureUploadData.length);
-    }
-    else if (queryString.length > kCountlyGETRequestMaxLength || self.alwaysUsePOST)
-    {
-        request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:serverInputEndpoint]];
-        request.HTTPMethod = @"POST";
-        request.HTTPBody = [queryString cly_dataUTF8];
-    }
-    else
-    {
-        NSString* fullRequestURL = [serverInputEndpoint stringByAppendingFormat:@"?%@", queryString];
-        request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:fullRequestURL]];
-    }
-
+    // Countly 的表单参数只用于本地排队，事件接口只接受未压缩的 JSON。
+    NSString* serverInputEndpoint = [self.host stringByAppendingString:kEventBatchEndpoint];
+    NSMutableURLRequest* request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:serverInputEndpoint]];
+    request.HTTPMethod = @"POST";
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    request.HTTPBody = jsonBody;
     request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-    BOOL isCompressed = [self compressRequestIfAllowed:request];
     NSTimeInterval requestStartTime = CountlyCommon.sharedInstance.monotonicTime;
     self.connection = [self.URLSession dataTaskWithRequest:request completionHandler:^(NSData * data, NSURLResponse * response, NSError * error)
     {
@@ -430,7 +399,8 @@ static dispatch_once_t onceToken;
 
         if (!error)
         {
-            if ([self isRequestSuccessful:response data:data])
+            NSInteger status = ((NSHTTPURLResponse*)response).statusCode;
+            if (status >= 200 && status < 300 && [CountlyEventBatch isSuccessResponse:data])
             {
                 CLY_LOG_D(@"[CountlyConnectionManager] proceedOnQueue completion, request completed successfully, endpoint: [%@], duration: [%ld] seconds", request.URL.path, duration);
 
@@ -474,9 +444,6 @@ static dispatch_once_t onceToken;
                 }
 
                 self.hasAnyRequestFailed = YES; // Mark that a request has failed
-
-                if (isCompressed)
-                    [self blockRequestCompression];
 
                 if(requestCallback){
                     requestCallback([data cly_stringUTF8], NO);
@@ -814,8 +781,13 @@ static dispatch_once_t onceToken;
     if (!events)
         return;
 
-    NSString* queryString = [[self queryEssentials] stringByAppendingFormat:@"&%@=%@", kCountlyQSKeyEvents, events];
-    [self addToQueueWithCallback:queryString callback:callback];
+    NSArray<NSString *> *chunks = [CountlyEventBatch requestChunksFromEventsJSON:events];
+    if (!chunks.count && callback) callback(@"No valid events to send", NO);
+    for (NSUInteger i = 0; i < chunks.count; i++)
+    {
+        NSString* queryString = [[self queryEssentials] stringByAppendingString:chunks[i]];
+        [self addToQueueWithCallback:queryString callback:(i + 1 == chunks.count ? callback : nil)];
+    }
 }
 
 - (void)sendEventsWithCallback:(CLYRequestCallback)callback
